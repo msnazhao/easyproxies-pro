@@ -22,7 +22,7 @@ func (m *Manager) RefreshExitMetadata(ctx context.Context, h *EntryHandle) {
 
 func (m *Manager) ensureEnrichWorkers() {
 	m.enrichOnce.Do(func() {
-		m.enrichCh = make(chan enrichTask, 4096)
+		m.enrichCh = make(chan enrichTask, 512)
 		for range enrichWorkerCount {
 			go m.runEnrichWorker()
 		}

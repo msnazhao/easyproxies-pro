@@ -3,19 +3,18 @@ package pool
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-// NetDialer provides standard Go net.Conn dialing through a pool outbound.
 type NetDialer interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-var dialerRegistry sync.Map // map[string]NetDialer
+var dialerRegistry sync.Map // map[string]*poolDialerAdapter
 
-// poolDialerAdapter wraps a poolOutbound to satisfy NetDialer.
 type poolDialerAdapter struct {
 	pool *poolOutbound
 }
@@ -25,12 +24,20 @@ func (a *poolDialerAdapter) DialContext(ctx context.Context, network, address st
 	return a.pool.DialContext(ctx, network, dest)
 }
 
-// registerDialer adds a pool outbound to the global dialer registry.
+type regionDialerAdapter struct {
+	pool   *poolOutbound
+	region string
+}
+
+func (a *regionDialerAdapter) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	dest := M.ParseSocksaddr(address)
+	return a.pool.DialRegionContext(ctx, a.region, network, dest)
+}
+
 func registerDialer(tag string, p *poolOutbound) {
 	dialerRegistry.Store(tag, &poolDialerAdapter{pool: p})
 }
 
-// GetDialer returns a NetDialer for the given pool tag.
 func GetDialer(tag string) (NetDialer, bool) {
 	v, ok := dialerRegistry.Load(tag)
 	if !ok {
@@ -39,7 +46,24 @@ func GetDialer(tag string) (NetDialer, bool) {
 	return v.(NetDialer), true
 }
 
-// ResetDialerRegistry clears the dialer registry (called during config reload).
+// GetRegionDialer returns a lightweight region/country-scoped view over an
+// existing pool without allocating duplicate poolOutbound instances.
+func GetRegionDialer(poolTag, regionOrCountry string) (NetDialer, bool) {
+	v, ok := dialerRegistry.Load(poolTag)
+	if !ok {
+		return nil, false
+	}
+	adapter, ok := v.(*poolDialerAdapter)
+	if !ok || adapter.pool == nil {
+		return nil, false
+	}
+	region := strings.ToLower(strings.TrimSpace(regionOrCountry))
+	if region == "" {
+		return adapter, true
+	}
+	return &regionDialerAdapter{pool: adapter.pool, region: region}, true
+}
+
 func ResetDialerRegistry() {
 	dialerRegistry.Range(func(key, _ any) bool {
 		dialerRegistry.Delete(key)
@@ -47,8 +71,6 @@ func ResetDialerRegistry() {
 	})
 }
 
-// unregisterDialer removes only the closing pool's adapter. A replacement pool
-// may already have registered the same tag during a failed startup/rollback.
 func unregisterDialer(tag string, p *poolOutbound) {
 	value, ok := dialerRegistry.Load(tag)
 	if !ok {

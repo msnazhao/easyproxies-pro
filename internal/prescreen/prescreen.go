@@ -38,9 +38,9 @@ type Options struct {
 	Loggerf         func(format string, args ...any)
 }
 
-// Stats captures node counts across the 3 pre-screening stages.
 type Stats struct {
 	Raw             int
+	Deduped         int
 	SyntaxOK        int
 	DNSOK           int
 	UniqueHosts     int
@@ -123,10 +123,12 @@ func Filter(ctx context.Context, nodes []config.NodeConfig, opts Options) (Resul
 		}
 	}
 
-	// Stage 0: In-memory URI syntax, protocol and literal private-IP filtering.
+	// Stage 0: deduplicate by canonical protocol/parameter key, reject deprecated
+	// sing-box schemes, validate syntax, and filter literal private IPs.
 	stage0 := make([]parsedCandidate, 0, len(nodes))
 	uniqueHosts := make([]string, 0)
 	hostSeen := make(map[string]struct{})
+	nodeKeySeen := make(map[string]struct{}, len(nodes))
 	for _, node := range nodes {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
@@ -135,6 +137,19 @@ func Filter(ctx context.Context, nodes []config.NodeConfig, opts Options) (Resul
 		if uri == "" {
 			continue
 		}
+		if isDeprecatedRuntimeScheme(uri) {
+			continue
+		}
+		node.URI = uri
+		nodeKey := node.NodeKey()
+		if nodeKey == "" {
+			nodeKey = uri
+		}
+		if _, dup := nodeKeySeen[nodeKey]; dup {
+			res.Stats.Deduped++
+			continue
+		}
+		nodeKeySeen[nodeKey] = struct{}{}
 		if err := validateURI(uri); err != nil {
 			continue
 		}
@@ -142,7 +157,6 @@ func Filter(ctx context.Context, nodes []config.NodeConfig, opts Options) (Resul
 		if !ok || host == "" || port == 0 {
 			continue
 		}
-		node.URI = uri
 		cand := parsedCandidate{node: node, host: strings.ToLower(host), port: port, isUDP: isUDP}
 		if addr, err := netip.ParseAddr(strings.Trim(cand.host, "[]")); err == nil {
 			addr = addr.Unmap()
@@ -297,8 +311,14 @@ func logSummary(loggerf func(string, ...any), s Stats) {
 	if loggerf == nil {
 		return
 	}
-	loggerf("prescreen: raw=%d -> syntax=%d -> dns=%d (hosts=%d) -> tcp=%d (endpoints=%d) + udp=%d => kept=%d in %s",
-		s.Raw, s.SyntaxOK, s.DNSOK, s.UniqueHosts, s.TCPReachable, s.UniqueEndpoints, s.UDPPassthrough, s.TCPReachable+s.UDPPassthrough, s.Duration.Round(time.Millisecond))
+	loggerf("prescreen: raw=%d deduped=%d -> syntax=%d -> dns=%d (hosts=%d) -> tcp=%d (endpoints=%d) + udp=%d => kept=%d in %s",
+		s.Raw, s.Deduped, s.SyntaxOK, s.DNSOK, s.UniqueHosts, s.TCPReachable, s.UniqueEndpoints, s.UDPPassthrough, s.TCPReachable+s.UDPPassthrough, s.Duration.Round(time.Millisecond))
+}
+
+func isDeprecatedRuntimeScheme(rawURI string) bool {
+	lower := strings.ToLower(rawURI)
+	return strings.HasPrefix(lower, "ssr://") ||
+		strings.HasPrefix(lower, "shadowsocksr://")
 }
 
 func pickResolvedAddr(addrs []netip.Addr, allowPrivate bool) (netip.Addr, bool) {

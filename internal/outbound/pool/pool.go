@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/rand"
 	"net"
 	"net/http"
 	"strings"
@@ -74,6 +73,9 @@ type Options struct {
 	// SecondaryView marks auxiliary pool instances (GeoIP/sticky/hybrid views)
 	// that share monitor entries registered by the primary pool without re-registering.
 	SecondaryView bool
+	// ProbeVerifyCount sets consecutive independent connections required to pass a
+	// health probe. Values <= 1 perform a single probe (used by single-conn fixtures).
+	ProbeVerifyCount int
 }
 
 // MemberMeta carries optional descriptive information for monitoring UI.
@@ -115,8 +117,6 @@ type poolOutbound struct {
 	membersByTag   map[string]*memberState
 	mu             sync.RWMutex
 	rrCounter      atomic.Uint32
-	rng            *rand.Rand
-	rngMu          sync.Mutex // protects rng for random mode
 	monitor        *monitor.Manager
 	candidatesPool sync.Pool
 	sticky         bool
@@ -147,7 +147,6 @@ func newPool(ctx context.Context, _ adapter.Router, logger singlog.ContextLogger
 		manager: manager,
 		options: normalized,
 		mode:    normalized.Mode,
-		rng:     rand.New(rand.NewSource(time.Now().UnixNano())),
 		monitor: monitorMgr,
 		sticky:  normalized.Sticky,
 		candidatesPool: sync.Pool{
@@ -260,7 +259,7 @@ func normalizeOptions(options Options) Options {
 	return options
 }
 
-func (p *poolOutbound) Start(stage adapter.StartStage) error {
+func (p *poolOutbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -270,11 +269,9 @@ func (p *poolOutbound) Start(stage adapter.StartStage) error {
 	if err != nil {
 		return err
 	}
-	// Initial health checks are driven centrally by the monitor's probeAllNodes
-	// (StartPeriodicHealthCheck on boot, ProbeAllNow on reload), bounded by the
-	// configured probe concurrency. A per-pool startup probe re-probed the same
-	// nodes and, with one pool per node, required a process-wide semaphore to
-	// avoid fd exhaustion; routing all probing through the monitor removes both.
+	if scope != nil {
+		scope.Add(p.Close)
+	}
 	return nil
 }
 
@@ -342,7 +339,26 @@ func (p *poolOutbound) initializeMembersLocked() error {
 	return nil
 }
 
+type regionContextKey struct{}
+
+func withRegionOverride(ctx context.Context, region string) context.Context {
+	return context.WithValue(ctx, regionContextKey{}, region)
+}
+
+func regionFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(regionContextKey{}).(string)
+	return v
+}
+
+func (p *poolOutbound) DialRegionContext(ctx context.Context, region, network string, destination M.Socksaddr) (net.Conn, error) {
+	return p.DialContext(withRegionOverride(ctx, region), network, destination)
+}
+
 func (p *poolOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	regionFilter := regionFromContext(ctx)
 	exitIP := routing.ExitIPFromContext(ctx)
 	if exitIP.IsValid() {
 		if !p.options.SessionRouting {
@@ -385,7 +401,7 @@ func (p *poolOutbound) DialContext(ctx context.Context, network string, destinat
 		} else if fastest.Enabled && p.options.SessionRouting {
 			member, err = p.pickFastest(network, tried, fastest)
 		} else {
-			member, err = p.pickMemberFiltered(network, tried, stickyKey)
+			member, err = p.pickMemberForWithRegion(network, tried, stickyKey, "", routing.FastestRoute{}, regionFilter)
 		}
 		if err != nil {
 			if lastErr != nil {
@@ -639,7 +655,15 @@ func (p *poolOutbound) pickFastest(network string, tried map[string]bool, fastes
 }
 
 func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stickyKey, nodeID string, fastest routing.FastestRoute) (*memberState, error) {
+	return p.pickMemberForWithRegion(network, tried, stickyKey, nodeID, fastest, "")
+}
+
+func (p *poolOutbound) pickMemberForWithRegion(network string, tried map[string]bool, stickyKey, nodeID string, fastest routing.FastestRoute, regionOverride string) (*memberState, error) {
 	now := time.Now()
+	effectiveRegion := regionOverride
+	if effectiveRegion == "" {
+		effectiveRegion = p.options.Region
+	}
 
 	p.mu.RLock()
 	if len(p.members) == 0 {
@@ -670,7 +694,7 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 		for _, member := range p.membersByID[nodeID] {
 			if !tried[member.tag] && (network == "" || common.Contains(member.outbound.Network(), network)) &&
 				(member.entry == nil || member.entry.AvailableFast(nowNano)) &&
-				(p.options.Region == "" || (member.entry != nil && member.entry.ExitRegion() == p.options.Region)) &&
+				(effectiveRegion == "" || matchesRegionOrCountry(member.entry, effectiveRegion)) &&
 				(member.shared == nil || !member.shared.isBlacklistedFast(now)) {
 				p.mu.RUnlock()
 				return member, nil
@@ -678,13 +702,13 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 		}
 	}
 	candidates := p.getCandidateBuffer()
-	candidates = p.availableMembersLocked(now, network, candidates)
+	candidates = p.availableMembersLocked(now, network, effectiveRegion, candidates)
 	p.mu.RUnlock()
 
 	if len(candidates) == 0 {
 		p.mu.Lock()
 		if p.releaseIfAllBlacklistedLocked(now) {
-			candidates = p.availableMembersLocked(now, network, candidates[:0])
+			candidates = p.availableMembersLocked(now, network, effectiveRegion, candidates[:0])
 		}
 		p.mu.Unlock()
 	}
@@ -703,7 +727,7 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 			if entry == nil || !entry.Available() || entry.LastLatency() <= 0 {
 				continue
 			}
-			if fastest.Country != "" && (!entry.ExitKnown() || entry.ExitCountryCode() != fastest.Country) {
+			if fastest.Country != "" && (!entry.ExitKnown() || !strings.EqualFold(entry.ExitCountryCode(), fastest.Country)) {
 				continue
 			}
 			filtered = append(filtered, member)
@@ -728,8 +752,6 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 				filtered = append(filtered, m)
 			}
 		}
-		// If filtering left nothing, fall back to all candidates so we still
-		// dial something (matches per-node single-member retry semantics).
 		if len(filtered) > 0 {
 			candidates = filtered
 		}
@@ -746,7 +768,11 @@ func (p *poolOutbound) pickMemberFor(network string, tried map[string]bool, stic
 	}
 	if member == nil {
 		if fastest.Enabled {
-			member = p.selectLowestLatency(candidates)
+			if fastest.Random {
+				member = p.selectOptimalRandom(candidates)
+			} else {
+				member = p.selectBestQuality(candidates)
+			}
 		} else {
 			member = p.selectMember(candidates, stickyKey)
 		}
@@ -773,13 +799,13 @@ func (p *poolOutbound) pickMember(network string) (*memberState, error) {
 		p.mu.Unlock()
 		p.mu.RLock()
 	}
-	candidates = p.availableMembersLocked(now, network, candidates)
+	candidates = p.availableMembersLocked(now, network, p.options.Region, candidates)
 	p.mu.RUnlock()
 
 	if len(candidates) == 0 {
 		p.mu.Lock()
 		if p.releaseIfAllBlacklistedLocked(now) {
-			candidates = p.availableMembersLocked(now, network, candidates)
+			candidates = p.availableMembersLocked(now, network, p.options.Region, candidates)
 		}
 		p.mu.Unlock()
 	}
@@ -794,7 +820,7 @@ func (p *poolOutbound) pickMember(network string) (*memberState, error) {
 	return member, nil
 }
 
-func (p *poolOutbound) availableMembersLocked(now time.Time, network string, buf []*memberState) []*memberState {
+func (p *poolOutbound) availableMembersLocked(now time.Time, network, regionFilter string, buf []*memberState) []*memberState {
 	result := buf[:0]
 	nowNano := now.UnixNano()
 	for _, member := range p.members {
@@ -808,7 +834,7 @@ func (p *poolOutbound) availableMembersLocked(now time.Time, network string, buf
 		if member.entry != nil && !member.entry.AvailableFast(nowNano) {
 			continue
 		}
-		if p.options.Region != "" && member.entry.ExitRegion() != p.options.Region {
+		if regionFilter != "" && !matchesRegionOrCountry(member.entry, regionFilter) {
 			continue
 		}
 		result = append(result, member)
@@ -890,21 +916,29 @@ func (p *poolOutbound) selectSticky(candidates []*memberState, stickyKey string)
 	return member
 }
 
-// selectByMode applies the configured scheduling strategy.
 func (p *poolOutbound) selectByMode(candidates []*memberState) *memberState {
 	switch p.mode {
 	case modeRandom:
-		p.rngMu.Lock()
-		idx := p.rng.Intn(len(candidates))
-		p.rngMu.Unlock()
-		return candidates[idx]
+		return p.selectOptimalRandom(candidates)
 	case modeBalance:
 		// Snapshot load once, then rotate distinct measured exits among the
-		// least-loaded nodes. Multiple subscription nodes may share one exit.
+		// least-loaded nodes. When measured quality exists, keep only the best
+		// node per shared exit; unmeasured fixtures keep full group rotation.
 		var minActive int32
 		var groups [][]*memberState
 		indices := make(map[string]int, len(candidates))
+		hasMeasured := false
 		for _, member := range candidates {
+			if s, _, _ := memberScore(member); s > 0 {
+				hasMeasured = true
+				break
+			}
+		}
+		poolCandidates := candidates
+		if hasMeasured {
+			poolCandidates, _ = dedupeByExitBest(candidates)
+		}
+		for _, member := range poolCandidates {
 			var active int32
 			if member.shared != nil {
 				active = member.shared.activeCount()
@@ -936,10 +970,11 @@ func (p *poolOutbound) selectByMode(candidates []*memberState) *memberState {
 		group := groups[turn%groupCount]
 		return group[(turn/groupCount)%uint64(len(group))]
 	case modeLatency:
-		return p.selectLowestLatency(candidates)
+		return p.selectBestQuality(candidates)
 	default:
-		idx := int(p.rrCounter.Add(1)-1) % len(candidates)
-		return candidates[idx]
+		poolCandidates, _ := dedupeByExitBest(candidates)
+		idx := int(p.rrCounter.Add(1)-1) % len(poolCandidates)
+		return poolCandidates[idx]
 	}
 }
 
@@ -968,35 +1003,6 @@ func selectLowestAbuseISP(candidates []*memberState, tried map[string]bool) *mem
 		}
 	}
 	return selected
-}
-
-func (p *poolOutbound) selectLowestLatency(candidates []*memberState) *memberState {
-	// Pick the candidate with the lowest measured latency.
-	// Candidates without a latency reading (never probed) are deprioritized;
-	// if all are unmeasured, fall back to round-robin.
-	var selected *memberState
-	var minLatency time.Duration
-	hasMeasured := false
-	for _, member := range candidates {
-		if member.entry == nil {
-			continue
-		}
-		latency := member.entry.LastLatency()
-		if latency <= 0 {
-			continue
-		}
-		if !hasMeasured || latency < minLatency {
-			selected = member
-			minLatency = latency
-			hasMeasured = true
-		}
-	}
-	if selected != nil {
-		return selected
-	}
-	// Fallback: no measurements yet — round-robin.
-	idx := int(p.rrCounter.Add(1)-1) % len(candidates)
-	return candidates[idx]
 }
 
 // blacklistFailedPin reports whether a failed session pin blacklists its node
@@ -1075,10 +1081,16 @@ func (p *poolOutbound) recordSuccess(member *memberState) {
 
 func (p *poolOutbound) wrapConn(conn net.Conn, member *memberState) net.Conn {
 	member.entry.IncActive()
-	return &trackedConn{Conn: conn, release: func() {
-		member.entry.DecActive()
-		p.decActive(member)
-	}}
+	return &trackedConn{
+		Conn:   conn,
+		pool:   p,
+		member: member,
+		dialAt: time.Now(),
+		release: func() {
+			member.entry.DecActive()
+			p.decActive(member)
+		},
+	}
 }
 
 func (p *poolOutbound) wrapPacketConn(conn net.PacketConn, member *memberState) net.PacketConn {
@@ -1116,9 +1128,12 @@ func upgradeProbeConn(ctx context.Context, conn net.Conn, host string, useTLS, s
 	return tlsConn, nil
 }
 
-const maxProbeHeaderBytes = 64 * 1024
+const (
+	maxProbeHeaderBytes = 64 * 1024
+	probeMaxSingleRTT   = 3500 * time.Millisecond
+)
 
-var exitLookupGate = make(chan struct{}, 16)
+var exitLookupGate = make(chan struct{}, 24)
 var exitLookupErrors atomic.Int64
 
 // httpProbe validates an HTTP response without reading its body.
@@ -1127,10 +1142,27 @@ func httpProbe(conn net.Conn, host string) (time.Duration, error) {
 }
 
 func httpProbeContext(ctx context.Context, conn net.Conn, host string) (time.Duration, error) {
-	req := fmt.Sprintf("GET /generate_204 HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: easy-proxies-health\r\n\r\n", host)
+	return httpProbePathContext(ctx, conn, host, "/generate_204", false)
+}
+
+func httpProbePathContext(ctx context.Context, conn net.Conn, host, path string, strict204 bool) (time.Duration, error) {
+	reader := bufio.NewReader(io.LimitReader(conn, maxProbeHeaderBytes))
+	rtt, _, err := httpProbeRoundTrip(ctx, conn, reader, host, path, strict204, false)
+	return rtt, err
+}
+
+func httpProbeRoundTrip(ctx context.Context, conn net.Conn, reader *bufio.Reader, host, path string, strict204, keepAlive bool) (time.Duration, bool, error) {
+	if path == "" {
+		path = "/generate_204"
+	}
+	connHdr := "close"
+	if keepAlive {
+		connHdr = "keep-alive"
+	}
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: %s\r\nUser-Agent: easy-proxies-health\r\n\r\n", path, host, connHdr)
 	now := time.Now()
-	writeDeadline := now.Add(5 * time.Second)
-	readDeadline := now.Add(10 * time.Second)
+	writeDeadline := now.Add(4 * time.Second)
+	readDeadline := now.Add(8 * time.Second)
 	if ctxDeadline, ok := ctx.Deadline(); ok {
 		if ctxDeadline.Before(writeDeadline) {
 			writeDeadline = ctxDeadline
@@ -1142,19 +1174,46 @@ func httpProbeContext(ctx context.Context, conn net.Conn, host string) (time.Dur
 	_ = conn.SetWriteDeadline(writeDeadline)
 	start := time.Now()
 	if _, err := io.WriteString(conn, req); err != nil {
-		return 0, fmt.Errorf("write request: %w", err)
+		return 0, false, fmt.Errorf("write request: %w", err)
 	}
 	_ = conn.SetReadDeadline(readDeadline)
-	response, err := http.ReadResponse(bufio.NewReader(io.LimitReader(conn, maxProbeHeaderBytes)), &http.Request{Method: http.MethodGet})
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
 	if err != nil {
-		return 0, fmt.Errorf("read HTTP response: %w", err)
+		return 0, false, fmt.Errorf("read HTTP response: %w", err)
 	}
-	// The caller owns and closes conn. Closing response.Body here could drain
-	// an unbounded or stalled body; only the headers matter to this probe.
-	if response.StatusCode < 200 || response.StatusCode >= 400 {
-		return 0, fmt.Errorf("HTTP probe returned status %d", response.StatusCode)
+	if strict204 {
+		// Standard 204 endpoints must not redirect or return captive/interception pages.
+		if is204ProbePath(path) {
+			if response.StatusCode != http.StatusNoContent && !(response.StatusCode == http.StatusOK && response.ContentLength == 0) {
+				return 0, false, fmt.Errorf("HTTP probe returned unexpected status %d", response.StatusCode)
+			}
+		} else if response.StatusCode < 200 || response.StatusCode >= 300 {
+			return 0, false, fmt.Errorf("HTTP probe returned status %d", response.StatusCode)
+		}
+	} else if response.StatusCode < 200 || response.StatusCode >= 400 {
+		return 0, false, fmt.Errorf("HTTP probe returned status %d", response.StatusCode)
 	}
-	return time.Since(start), nil
+	canReuse := keepAlive && !response.Close && (response.StatusCode == http.StatusNoContent || response.ContentLength == 0)
+	return time.Since(start), canReuse, nil
+}
+
+func is204ProbePath(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.Contains(lower, "generate_204") || strings.Contains(lower, "gen_204")
+}
+
+func probeHostHeader(host string, dst M.Socksaddr, useTLS bool) string {
+	if host == "" {
+		return dst.AddrString()
+	}
+	defaultPort := uint16(80)
+	if useTLS {
+		defaultPort = 443
+	}
+	if dst.Port != 0 && dst.Port != defaultPort {
+		return net.JoinHostPort(host, fmt.Sprintf("%d", dst.Port))
+	}
+	return host
 }
 
 func isProbeTimeoutError(err error) bool {
@@ -1171,14 +1230,97 @@ func isProbeTimeoutError(err error) bool {
 	return classifyFailure(err) != faultPermanent
 }
 
-// probeMember dials the probe destination through a member and measures latency.
-// A context watchdog force-closes the underlying connection when ctx is cancelled
-// or its deadline fires. This is essential: some sing-box outbound connection
-// types do not honor SetDeadline, so without the watchdog a probe against a node
-// that accepts TCP but never sends an HTTP response would block on Read / the TLS
-// handshake forever, leaking goroutines and hanging the whole batch probe
-// (wg.Wait would never return, freezing the WebUI at "N/M").
+type probeSample struct {
+	connRTT      time.Duration
+	httpRTT1     time.Duration
+	httpRTT2     time.Duration
+	hasKeepAlive bool
+}
+
+func (p *poolOutbound) probeOnce(ctx context.Context, member *memberState, destination M.Socksaddr, host, path string, useTLS, skipCertVerify, strict204, sampleKeepAlive bool) (probeSample, bool, error) {
+	start := time.Now()
+	rawConn, err := member.outbound.DialContext(ctx, N.NetworkTCP, destination)
+	if err != nil {
+		return probeSample{}, false, err
+	}
+	// AfterFunc closes the socket on cancellation without spawning a blocked watchdog goroutine.
+	stopWatchdog := context.AfterFunc(ctx, func() {
+		_ = rawConn.Close()
+	})
+	defer stopWatchdog()
+	defer rawConn.Close()
+
+	conn := rawConn
+	if conn, err = upgradeProbeConn(ctx, conn, host, useTLS, skipCertVerify); err != nil {
+		return probeSample{}, true, err
+	}
+
+	hostHeader := probeHostHeader(host, destination, useTLS)
+	reader := bufio.NewReader(io.LimitReader(conn, maxProbeHeaderBytes))
+	httpRTT1, canReuse, err := httpProbeRoundTrip(ctx, conn, reader, hostHeader, path, strict204, sampleKeepAlive)
+	if err != nil {
+		return probeSample{}, false, err
+	}
+	connRTT := time.Since(start)
+	res := probeSample{connRTT: connRTT, httpRTT1: httpRTT1}
+
+	// Sample a second lightweight HTTP round-trip on the already-established TLS
+	// tunnel to isolate steady link jitter from DNS and handshake variance.
+	if canReuse && ctx.Err() == nil {
+		enoughBudget := true
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < 800*time.Millisecond {
+			enoughBudget = false
+		}
+		if enoughBudget {
+			if rtt2, _, err2 := httpProbeRoundTrip(ctx, conn, reader, hostHeader, path, strict204, false); err2 == nil && rtt2 > 0 {
+				res.httpRTT2 = rtt2
+				res.hasKeepAlive = true
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return probeSample{}, false, err
+	}
+	return res, false, nil
+}
+
+func computeSteadyProbeResult(s1, s2 probeSample) (steadyLatency, steadyJitter time.Duration) {
+	// Measure pure post-TLS HTTP round-trip TTFB on the warmed second connection
+	// so reported latency reflects true 1-RTT forwarding delay instead of 3-4x
+	// TCP/TLS/DNS handshake overhead.
+	if s2.hasKeepAlive && s2.httpRTT2 > 0 {
+		if s2.httpRTT1 > s2.httpRTT2*13/10 {
+			steadyLatency = s2.httpRTT2
+		} else {
+			steadyLatency = (s2.httpRTT1 + s2.httpRTT2) / 2
+		}
+		diff := s2.httpRTT2 - s2.httpRTT1
+		if diff < 0 {
+			diff = -diff
+		}
+		steadyJitter = diff
+		return steadyLatency, steadyJitter
+	}
+
+	steadyLatency = s2.httpRTT1
+	if steadyLatency <= 0 {
+		steadyLatency = s2.connRTT
+	}
+	if s1.httpRTT1 > 0 && s1.httpRTT1 <= steadyLatency*13/10 {
+		diff := s1.httpRTT1 - steadyLatency
+		if diff < 0 {
+			diff = -diff
+		}
+		steadyJitter = diff
+	}
+	return steadyLatency, steadyJitter
+}
+
 func (p *poolOutbound) probeMember(ctx context.Context, member *memberState, destination M.Socksaddr, host string, useTLS, skipCertVerify bool) (time.Duration, error) {
+	return p.probeMemberWithPath(ctx, member, destination, host, "/generate_204", useTLS, skipCertVerify)
+}
+
+func (p *poolOutbound) probeMemberWithPath(ctx context.Context, member *memberState, destination M.Socksaddr, host, path string, useTLS, skipCertVerify bool) (time.Duration, error) {
 	recordNonTLSError := func(err error) {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return
@@ -1206,36 +1348,12 @@ func (p *poolOutbound) probeMember(ctx context.Context, member *memberState, des
 		}
 		recordNonTLSError(err)
 	}
-	start := time.Now()
-	rawConn, err := member.outbound.DialContext(ctx, N.NetworkTCP, destination)
-	if err != nil {
-		recordNonTLSError(err)
-		return 0, err
-	}
-	// Watchdog: close the raw connection as soon as ctx is done so any blocked
-	// Read/Write/handshake below is unblocked even when SetDeadline is a no-op.
-	probeDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = rawConn.Close()
-		case <-probeDone:
+	handleProbeErr := func(tlsStage bool, err error) (time.Duration, error) {
+		if tlsStage {
+			recordTLSFailure(err, true)
+			return 0, err
 		}
-	}()
-	defer close(probeDone)
-	defer rawConn.Close()
-
-	conn := rawConn
-	// HTTPS probes always negotiate TLS; certificate validation follows the
-	// configured skip-cert policy (strict by default).
-	if conn, err = upgradeProbeConn(ctx, conn, host, useTLS, skipCertVerify); err != nil {
-		recordTLSFailure(err, true)
-		return 0, err
-	}
-
-	// Perform HTTP probe to measure actual latency (TTFB).
-	if _, err = httpProbeContext(ctx, conn, destination.AddrString()); err != nil {
-		isHTTPStatus := strings.Contains(err.Error(), "HTTP probe returned status")
+		isHTTPStatus := strings.Contains(err.Error(), "HTTP probe returned")
 		if isHTTPStatus {
 			recordTLSFailure(err, false)
 		} else {
@@ -1244,18 +1362,47 @@ func (p *poolOutbound) probeMember(ctx context.Context, member *memberState, des
 		return 0, err
 	}
 
-	if err := ctx.Err(); err != nil {
-		return 0, err
+	verifyCount := p.options.ProbeVerifyCount
+	strict204 := verifyCount >= 2
+
+	s1, tlsStage, err := p.probeOnce(ctx, member, destination, host, path, useTLS, skipCertVerify, strict204, false)
+	if err != nil {
+		return handleProbeErr(tlsStage, err)
 	}
-	duration := time.Since(start)
-	if member.entry != nil {
-		member.entry.RecordSuccessWithLatency(duration)
+
+	var duration time.Duration
+	if verifyCount >= 2 {
+		if s1.connRTT > probeMaxSingleRTT {
+			slowErr := fmt.Errorf("probe latency too high: %s", s1.connRTT.Round(time.Millisecond))
+			recordNonTLSError(slowErr)
+			return 0, slowErr
+		}
+		s2, tlsStage2, err2 := p.probeOnce(ctx, member, destination, host, path, useTLS, skipCertVerify, strict204, true)
+		if err2 != nil {
+			return handleProbeErr(tlsStage2, fmt.Errorf("stability recheck failed: %w", err2))
+		}
+		if s2.connRTT > probeMaxSingleRTT {
+			slowErr := fmt.Errorf("stability recheck latency too high: %s", s2.connRTT.Round(time.Millisecond))
+			recordNonTLSError(slowErr)
+			return 0, slowErr
+		}
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		steadyLat, steadyJitter := computeSteadyProbeResult(s1, s2)
+		duration = steadyLat
+		if member.entry != nil {
+			member.entry.RecordSteadyProbe(steadyLat, steadyJitter)
+		}
+	} else {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		duration = s1.connRTT
+		if member.entry != nil {
+			member.entry.RecordSuccessWithLatency(duration)
+		}
 	}
-	// Clear a permanent pool blacklist on successful probe — a node that passes
-	// the health check should be available for selection immediately (fixes #8,
-	// #9). A live transient / rate-limit cooldown is deliberately preserved: the
-	// probe targets a different host than the failing request did, so passing it
-	// says nothing about an exhausted upstream quota.
 	if member.shared != nil {
 		member.shared.releaseIfPermanent(time.Now())
 	}
@@ -1263,12 +1410,12 @@ func (p *poolOutbound) probeMember(ctx context.Context, member *memberState, des
 }
 
 func (p *poolOutbound) setMemberProbe(member *memberState) {
-	destination, host, useTLS, skipCertVerify, ok := p.monitor.DestinationForProbe()
+	destination, host, path, useTLS, skipCertVerify, ok := p.monitor.ProbeSpec()
 	if !ok {
 		return
 	}
 	member.entry.SetProbeWithSuccess(func(ctx context.Context) (time.Duration, error) {
-		return p.probeMember(ctx, member, destination, host, useTLS, skipCertVerify)
+		return p.probeMemberWithPath(ctx, member, destination, host, path, useTLS, skipCertVerify)
 	}, func(ctx context.Context) {
 		used := member.entry.UsedSince(monitor.PeriodicProbeSince(ctx))
 		p.scheduleExitLookup(member, used)
@@ -1278,17 +1425,15 @@ func (p *poolOutbound) setMemberProbe(member *memberState) {
 	})
 }
 
-// makeProbeByTagFunc creates a probe function that works before member initialization
 func (p *poolOutbound) makeProbeByTagFunc(tag string) func(ctx context.Context) (time.Duration, error) {
 	if p.monitor == nil {
 		return nil
 	}
-	destination, host, useTLS, skipCertVerify, ok := p.monitor.DestinationForProbe()
+	destination, host, path, useTLS, skipCertVerify, ok := p.monitor.ProbeSpec()
 	if !ok {
 		return nil
 	}
 	return func(ctx context.Context) (time.Duration, error) {
-		// Ensure members are initialized
 		p.mu.RLock()
 		if len(p.members) == 0 {
 			p.mu.RUnlock()
@@ -1313,24 +1458,64 @@ func (p *poolOutbound) makeProbeByTagFunc(tag string) func(ctx context.Context) 
 			p.mu.RLock()
 		}
 
-		// Find the member by tag in O(1)
 		member := p.membersByTag[tag]
 		p.mu.RUnlock()
 
 		if member == nil {
 			return 0, E.New("member not found: ", tag)
 		}
-		return p.probeMember(ctx, member, destination, host, useTLS, skipCertVerify)
+		return p.probeMemberWithPath(ctx, member, destination, host, path, useTLS, skipCertVerify)
 	}
 }
 
 type trackedConn struct {
 	net.Conn
-	once    sync.Once
-	release func()
+	pool        *poolOutbound
+	member      *memberState
+	dialAt      time.Time
+	wrote       atomic.Bool
+	firstReadOK atomic.Bool
+	failed      atomic.Bool
+	closed      atomic.Bool
+	once        sync.Once
+	release     func()
+}
+
+func (c *trackedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && !c.wrote.Load() {
+		c.wrote.Store(true)
+	}
+	if err != nil && !c.closed.Load() && !c.firstReadOK.Load() && c.pool != nil && c.member != nil {
+		if c.failed.CompareAndSwap(false, true) {
+			c.pool.recordFailure(c.member, err)
+		}
+	}
+	return n, err
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	if c.firstReadOK.Load() {
+		return c.Conn.Read(p)
+	}
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		if c.firstReadOK.CompareAndSwap(false, true) && c.member != nil && c.member.entry != nil {
+			c.member.entry.RecordTrafficSuccess(time.Since(c.dialAt))
+		}
+		return n, err
+	}
+	// Detect lazy-dial proxies that accept TCP but drop immediately after first client payload.
+	if err != nil && c.wrote.Load() && !c.closed.Load() && c.pool != nil && c.member != nil {
+		if c.failed.CompareAndSwap(false, true) {
+			c.pool.recordFailure(c.member, err)
+		}
+	}
+	return n, err
 }
 
 func (c *trackedConn) Close() error {
+	c.closed.Store(true)
 	err := c.Conn.Close()
 	c.once.Do(c.release)
 	return err

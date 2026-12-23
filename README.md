@@ -23,7 +23,7 @@ The versioned image is `ghcr.io/msnazhao/easyproxies-pro:26.11.20`. Linux amd64 
 - **Automatic fail-over retry**: when a node's dial fails, the request is retried on another healthy node (configurable attempts)
 - **Exit-aware routing and monitoring**: show measured exit IP, country, provider, and entry-to-exit routes; filter nodes by exit country
 - **Subscription exports**: provide healthy nodes as V2Ray-compatible links or sing-box configuration, filtered by country and protocol
-- **Session routing on the main port**: use `username.sessionID` to keep the same upstream node across connections, or `username._fast1_` to select the fastest healthy node; the optional legacy source-IP sticky port remains available
+- **Session routing on the main port**: use `username.sessionID` to keep the same upstream node across connections, `username._fast_` (or `username._fast_us_`) to pick randomly among top healthy exits, or `username._fast1_` (or `username._fast1_us_`) to pick the single best healthy exit; the optional legacy source-IP sticky port remains available
 - **Multiple node sources**: inline config, `nodes.txt` file, or subscription URLs (Base64, plain text, Clash YAML)
 - **Subscription auto-refresh with hot-reload**: periodically fetches subscription updates and reloads without restart
 - **Stable per-node ports**: in `multi-port`/`hybrid` mode each node keeps the same local port across subscription refreshes and restarts (persisted to `node_ports.json`)
@@ -220,9 +220,11 @@ Both subscription endpoints require a successful health probe and current node a
 
 Health checks use HTTPS by default and immediately blacklist nodes that fail the check for the configured blacklist duration. Certificate verification is strict unless `skip_cert_verify` is explicitly enabled; even then, the health check still uses HTTPS/TLS.
 
-The reserved session username suffix `._fast1_` (for example `wang._fast1_`) selects the lowest measured latency among currently healthy nodes on every new connection, without creating a sticky binding. Existing connections are not migrated.
+The reserved session username suffix `._fast_` (for example `wang._fast_` or `wang._fast_us_`) selects randomly from the optimal tier of deduplicated healthy exits on every new connection without creating a sticky binding.
 
-Use `._fast1_us_` or `._fast1_gb_` to restrict selection to a measured US or GB exit. If no healthy matching exit exists, the request fails without falling back to another country.
+The reserved session username suffix `._fast1_` (for example `wang._fast1_`) selects the single best measured healthy exit on every new connection, without creating a sticky binding. Existing connections are not migrated.
+
+Use `._fast_us_` / `._fast1_us_` or any ISO two-letter country code to restrict selection to a measured exit in that country. If no healthy matching exit exists, the request fails without falling back to another country.
 
 Use `username._fast1_isp_` to select the healthy fixed-line or mobile ISP exit with the lowest known AbuseIPDB score. If scores tie, the exit with the lowest measured latency wins. Configure `ip_metadata.abuseipdb_keys` to obtain scores. The route selects an exit on every new connection and fails if no eligible ISP exit has a score.
 

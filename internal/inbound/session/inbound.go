@@ -75,7 +75,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	return h, nil
 }
 
-func (h *Inbound) Start(stage adapter.StartStage) error {
+func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
@@ -84,12 +84,18 @@ func (h *Inbound) Start(stage adapter.StartStage) error {
 			return err
 		}
 	}
-	return h.listener.Start()
+	if err := h.listener.Start(); err != nil {
+		return err
+	}
+	if scope != nil {
+		scope.Add(h.Close)
+	}
+	return nil
 }
 
 func (h *Inbound) Close() error { return common.Close(h.listener, h.tlsConfig) }
 
-func (h *Inbound) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
+func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	owned, err := h.newConnection(ctx, conn, metadata, onClose)
 	if !owned {
 		conn.Close()

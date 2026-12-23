@@ -308,69 +308,8 @@ type NodeConfig struct {
 	Source   NodeSource `yaml:"-" json:"source,omitempty"` // Runtime only, not persisted
 }
 
-// NodeKey returns a stable identifier for the node, used to preserve port
-// assignments across subscription refreshes and reloads.
-//
-// The identity deliberately ignores the parts of a proxy URI that subscription
-// providers commonly mutate without changing the underlying server: the
-// display name (#fragment) and query-parameter ordering. As long as the
-// scheme, credentials, host, port and parameter set are unchanged, a node
-// keeps the same key — and therefore the same proxy port.
 func (n *NodeConfig) NodeKey() string {
 	return stableNodeKey(n.URI)
-}
-
-// stableNodeKey derives a port-stable identity from a proxy URI by stripping the
-// volatile display name and canonicalizing query order. It never errors: on any
-// parse failure it falls back to the raw URI minus its fragment, so the result
-// is always at least as stable as the previous full-URI behavior.
-func stableNodeKey(uri string) string {
-	uri = strings.TrimSpace(uri)
-	if uri == "" {
-		return ""
-	}
-
-	// VMess accepts both base64 JSON and URL-format links. Only the encoded
-	// payload needs special treatment; URL links are canonicalized below.
-	if strings.HasPrefix(uri, "vmess://") && !strings.Contains(uri, "@") {
-		if idx := strings.Index(uri, "#"); idx != -1 {
-			uri = strings.TrimSpace(uri[:idx])
-		}
-		payload := strings.TrimPrefix(uri, "vmess://")
-		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-			decoded, err := encoding.DecodeString(payload)
-			if err != nil {
-				continue
-			}
-			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(decoded, &fields); err != nil || len(fields) == 0 {
-				continue
-			}
-			// VMess's display name lives inside its encoded JSON, not just in a
-			// URL fragment. It must not change a session's upstream identity.
-			delete(fields, "ps")
-			canonical, err := json.Marshal(fields)
-			if err == nil {
-				return "vmess://" + base64.RawURLEncoding.EncodeToString(canonical)
-			}
-		}
-		return uri
-	}
-
-	u, err := url.Parse(uri)
-	if err != nil {
-		if idx := strings.LastIndex(uri, "#"); idx != -1 {
-			return strings.TrimSpace(uri[:idx])
-		}
-		return uri
-	}
-
-	u.Fragment = "" // display name — volatile, not part of node identity
-	if u.RawQuery != "" {
-		// Encode() sorts keys, so reordered parameters yield the same key.
-		u.RawQuery = u.Query().Encode()
-	}
-	return u.String()
 }
 
 // Load reads YAML config from disk and applies defaults/validation.
@@ -557,12 +496,12 @@ func (c *Config) normalizeContext(ctx context.Context) error {
 		c.Nodes[idx].Source = NodeSourceInline
 	}
 
-	// Load nodes from file if specified (but NOT if subscriptions exist - subscription takes priority)
 	if c.NodesFile != "" && len(c.Subscriptions) == 0 {
 		fileNodes, err := loadNodesFromFile(c.NodesFile)
 		if err != nil {
 			return fmt.Errorf("load nodes from file %q: %w", c.NodesFile, err)
 		}
+		fileNodes, _ = dedupeNodesByKey(fileNodes)
 		for idx := range fileNodes {
 			fileNodes[idx].Source = NodeSourceFile
 		}

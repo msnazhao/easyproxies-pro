@@ -209,6 +209,7 @@ func Build(cfg *config.Config) (option.Options, error) {
 			BlacklistFailedPin: cfg.Pool.BlacklistFailedPin,
 			RetryAttempts:      cfg.Pool.RetryAttempts,
 			Metadata:           metadata,
+			ProbeVerifyCount:   2,
 		}
 		outbounds = append(outbounds, option.Outbound{
 			Type:    poolout.Type,
@@ -285,6 +286,7 @@ func Build(cfg *config.Config) (option.Options, error) {
 				RetryAttempts:      cfg.Pool.RetryAttempts,
 				Metadata:           perMeta,
 				SecondaryView:      enablePoolInbound,
+				ProbeVerifyCount:   2,
 			}
 			perPool := option.Outbound{
 				Type:    poolout.Type,
@@ -326,46 +328,19 @@ func Build(cfg *config.Config) (option.Options, error) {
 		}
 	}
 
-	// Build GeoIP region-based pool outbounds and routing
+	// Region and country routing reuses the primary pool via lightweight dialer
+	// views instead of duplicating poolOutbound instances per region.
 	if cfg.GeoIP.Enabled && enablePoolInbound {
-		// All region pools observe the same nodes; membership follows measured
-		// exit location at dial time instead of the server's GeoIP at build time.
-		for _, region := range geoip.AllRegions() {
-			regionPoolTag := fmt.Sprintf("pool-%s", region)
-			regionPoolOptions := poolout.Options{
-				Region:             region,
-				Mode:               cfg.Pool.Mode,
-				Members:            memberTags,
-				FailureThreshold:   cfg.Pool.FailureThreshold,
-				BlacklistDuration:  cfg.Pool.BlacklistDuration,
-				TransientCooldown:  cfg.Pool.TransientCooldown,
-				RateLimitCooldown:  cfg.Pool.RateLimitCooldown,
-				RetryEnabled:       cfg.Pool.RetryEnabledOrDefault(),
-				BlacklistFailedPin: cfg.Pool.BlacklistFailedPin,
-				RetryAttempts:      cfg.Pool.RetryAttempts,
-				Metadata:           metadata,
-				SecondaryView:      true,
-			}
-			outbounds = append(outbounds, option.Outbound{
-				Type:    poolout.Type,
-				Tag:     regionPoolTag,
-				Options: &regionPoolOptions,
-			})
-		}
-
-		// Log GeoIP routing info
 		geoipPort := cfg.GeoIP.Port
 		if geoipPort == 0 {
-			geoipPort = 1221 // Default GeoIP router port
+			geoipPort = 1221
 		}
 		geoipListen := cfg.GeoIP.Listen
 		if geoipListen == "" {
 			geoipListen = cfg.Listener.Address
 		}
-		log.Println("🌐 GeoIP Region Routing Enabled:")
-		log.Printf("   Access via: http://%s:%d/{region}", geoipListen, geoipPort)
-		log.Println("   Available regions: /jp, /kr, /us, /hk, /tw, /sg, /other")
-		log.Println("   Default (no path): all nodes pool")
+		log.Println("🌐 GeoIP Region/Country Routing Enabled:")
+		log.Printf("   Access via: http://%s:%d/{region_or_iso2}", geoipListen, geoipPort)
 	}
 
 	opts := option.Options{

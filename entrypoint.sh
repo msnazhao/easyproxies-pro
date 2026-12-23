@@ -5,6 +5,9 @@
 set -eu
 umask 077
 
+# Raise soft open-file limit for high-concurrency proxy pools and batch probes.
+ulimit -n 65535 2>/dev/null || true
+
 CONFIG_DIR="${EASY_PROXIES_CONFIG_DIR:-/etc/easy_proxies}"
 CONFIG_FILE="$CONFIG_DIR/config.yaml"
 NODES_FILE="$CONFIG_DIR/nodes.txt"

@@ -113,3 +113,23 @@ test('API keys load and changing only keys is detected by settings save',async()
  const before=f.run('_buildCoreSnapshot()');f.element('settingIPinfoKeys').value='replacement';
  assert.notEqual(f.run('_buildCoreSnapshot()'),before);
 });
+
+test('fast-random route generates _fast_ and _fast_<cc>_ session IDs',async()=>{
+ const f=await fixture();
+ const bodies=[];
+ f.context.fetch=async(path,opts)=>{
+   if(path==='/api/proxy-sessions/links'){
+     bodies.push(JSON.parse(opts.body));
+     return new Response(JSON.stringify({url:'http://u:p@127.0.0.1:2323',masked_url:'http://u:****@127.0.0.1:2323'}),{headers:{'Content-Type':'application/json'}});
+   }
+   return new Response('{}',{headers:{'Content-Type':'application/json'}});
+ };
+ f.element('proxyLinkMode').value='fast-random';
+ f.run('updateProxyLinkMode()');
+ assert.equal(f.element('proxyFastCountryField').hidden,false);
+ f.element('proxyFastCountry').value='';
+ await f.run('generateProxyLink({preventDefault(){}})');
+ f.element('proxyFastCountry').value='NL';
+ await f.run('generateProxyLink({preventDefault(){}})');
+ assert.deepEqual(bodies.map(b=>b.session_id),['_fast_','_fast_nl_']);
+});

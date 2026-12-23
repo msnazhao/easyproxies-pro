@@ -729,13 +729,13 @@
             <div class="panel-header"><div class="panel-title">接入链接生成器</div><span class="badge badge-offline">主入口</span></div>
             <form class="session-form" onsubmit="generateProxyLink(event)">
               <div class="form-grid">
-                <div class="form-group"><label for="proxyLinkMode">路由方式</label><select id="proxyLinkMode" class="setting-input" onchange="updateProxyLinkMode()"><option value="session">命名会话 · 固定出口</option><option value="exit-ip">指定出口 IP</option><option value="fastest">最快可用 · 动态出口</option><option value="fastest-isp">ISP · AbuseIPDB 最低分</option><option value="normal">普通连接 · 按池调度</option></select></div>
+                <div class="form-group"><label for="proxyLinkMode">路由方式</label><select id="proxyLinkMode" class="setting-input" onchange="updateProxyLinkMode()"><option value="session">命名会话 · 固定出口</option><option value="exit-ip">指定出口 IP</option><option value="fast-random">最优随机 · 动态出口</option><option value="fastest">最快可用 · 动态出口</option><option value="fastest-isp">ISP · AbuseIPDB 最低分</option><option value="normal">普通连接 · 按池调度</option></select></div>
                 <div class="form-group"><label for="proxyLinkScheme">代理协议</label><select id="proxyLinkScheme" class="setting-input" onchange="clearGeneratedLink()"><option value="http">HTTP / CONNECT</option><option value="socks5">SOCKS5</option></select></div>
               </div>
               <div class="form-group" id="proxySessionIDField" style="margin-top:16px"><label for="proxySessionID">会话 ID</label><div class="session-id-row"><input type="text" id="proxySessionID" class="setting-input" maxlength="100" pattern="[A-Za-z0-9_-]{1,100}" required autocomplete="off" placeholder="例如 task_01" oninput="clearGeneratedLink()" /><button type="button" class="btn" onclick="randomizeSessionID()">随机生成</button></div><p class="form-help" id="sessionIDHelp">1–100 位英文字母、数字、下划线或连字符。完整用户名为 基础用户名.会话ID。</p></div>
               <div class="form-group" id="proxyFastCountryField" hidden style="margin-top:16px"><label for="proxyFastCountry">出口国家</label><input type="text" id="proxyFastCountry" class="setting-input" maxlength="2" pattern="[A-Za-z]{2}" placeholder="不限国家" oninput="clearGeneratedLink()" /></div>
               <div class="form-group" id="proxyExitIPField" hidden style="margin-top:16px"><label for="proxyExitIP">出口 IP</label><input type="text" id="proxyExitIP" class="setting-input" maxlength="45" placeholder="例如 8.8.8.8" oninput="clearGeneratedLink()" /><p class="form-help">连接仅使用近期确认过此 IP 的健康节点。</p></div>
-              <p class="form-help" style="margin-top:10px">_fast1_ 每次连接选择最快健康节点，可用 _fast1_us_ 等两位国家代码限制出口。_fast1_isp_ 选择 AbuseIPDB 评分最低的健康固定线路或移动 ISP 出口，同分时选延迟最低的。</p>
+              <p class="form-help" style="margin-top:10px">_fast_ 从最优健康节点层加权随机选择（同出口自动择优归一），可用 _fast_us_ 等两位国家代码限制出口。_fast1_ 每次连接选择单一最优健康节点，可用 _fast1_us_ 等两位国家代码限制出口。_fast1_isp_ 选择 AbuseIPDB 评分最低的健康固定线路或移动 ISP 出口，同分时选延迟最低的。</p>
               <button type="submit" class="btn btn-primary" id="generateLinkBtn" style="margin-top:18px"><svg fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><use href="#i-link"/></svg> 生成接入链接</button>
               <div class="notice error-banner" id="linkError" role="alert" hidden style="margin-top:16px;margin-bottom:0"></div>
               <div class="generated-link" id="generatedLink" hidden><span class="form-help">接入 URL · 密码已遮蔽</span><code id="maskedProxyURL"></code><div class="copy-actions"><button type="button" class="btn" onclick="copyProxyLink('url')">复制完整 URL</button><button type="button" class="btn" onclick="copyProxyLink('curl')">复制 curl 命令</button></div><p class="form-help" style="margin-top:10px">复制内容包含真实凭据，请妥善保管；不会保存到浏览器本地存储。</p></div>
@@ -1663,9 +1663,9 @@
             <div class="cell-trunc" style="font-size: 11px; color: var(--text-muted)" title="${escapeHtml(n.tag)}">${escapeHtml(n.tag)}</div>
           </td>
           <td class="tt-mono">${n.port || '-'}</td>
-          <td>
+          <td title="${escapeHtml([ms>=0 ? '稳态延迟: '+ms+'ms' : '', n.quality_score>0 ? '质量分: '+n.quality_score : '', n.jitter_ms>0 ? '抖动: '+n.jitter_ms+'ms' : '', n.exit_rank>1 ? '同出口备份 #'+n.exit_rank : (n.exit_rank===1 ? '该出口最优' : '')].filter(Boolean).join(' | '))}">
             <div style="display:flex; align-items:center;">
-              <span class="tt-mono" style="width:40px">${ms>=0 ? ms+'ms' : '-'}</span>
+              <span class="tt-mono" style="width:46px">${ms>=0 ? ms+'ms' : '-'}</span>
               <div class="lat-bar"><div class="lat-fill" style="width:${getQualityWidth(ms)}%; background:${getQualityColor(ms)}"></div></div>
             </div>
           </td>
@@ -1989,9 +1989,9 @@
       document.getElementById('proxySessionIDField').hidden = !named;
       document.getElementById('proxySessionID').required = named;
       document.getElementById('proxySessionID').disabled = !named;
-      const fastest = mode === 'fastest';
-      document.getElementById('proxyFastCountryField').hidden = !fastest;
-      document.getElementById('proxyFastCountry').disabled = !fastest;
+      const hasCountry = mode === 'fastest' || mode === 'fast-random';
+      document.getElementById('proxyFastCountryField').hidden = !hasCountry;
+      document.getElementById('proxyFastCountry').disabled = !hasCountry;
       const exitIP = mode === 'exit-ip';
       document.getElementById('proxyExitIPField').hidden = !exitIP;
       document.getElementById('proxyExitIP').required = exitIP;
@@ -2011,7 +2011,10 @@
       const button = document.getElementById('generateLinkBtn');
       const mode = document.getElementById('proxyLinkMode').value;
       let sessionID = '';
-      if (mode === 'fastest') {
+      if (mode === 'fast-random') {
+        const country = document.getElementById('proxyFastCountry').value.trim().toLowerCase();
+        sessionID = country ? '_fast_' + country + '_' : '_fast_';
+      } else if (mode === 'fastest') {
         const country = document.getElementById('proxyFastCountry').value.trim().toLowerCase();
         sessionID = country ? '_fast1_' + country + '_' : '_fast1_';
       } else if (mode === 'fastest-isp') {

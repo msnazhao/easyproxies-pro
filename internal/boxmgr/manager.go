@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"easy_proxies/internal/builder"
@@ -34,12 +35,10 @@ const (
 	defaultDrainTimeout       = 10 * time.Second
 	defaultHealthCheckTimeout = 30 * time.Second
 	healthCheckPollInterval   = 500 * time.Millisecond
-	periodicHealthInterval    = 5 * time.Minute
-	// periodicHealthTimeout bounds each individual probe. Unreachable nodes wait
-	// out this full deadline, so at scale (thousands of nodes) it dominates the
-	// total sweep time; 5s covers a healthy node's dial+TLS+HTTP while letting
-	// dead nodes be abandoned sooner.
-	periodicHealthTimeout = 5 * time.Second
+	periodicHealthInterval    = 2 * time.Minute
+	// periodicHealthTimeout bounds two-step stability probes (2 independent
+	// connections for passing nodes, fast-fail on first dial for dead nodes).
+	periodicHealthTimeout = 6 * time.Second
 )
 
 // Logger defines logging interface for the manager.
@@ -89,6 +88,7 @@ type Manager struct {
 	baseCancel         context.CancelFunc
 	closed             bool
 	healthCheckStarted bool
+	pruneRunning       atomic.Bool
 }
 
 // New creates a BoxManager with the given config.
@@ -703,16 +703,19 @@ func (m *Manager) startGeoIPRouter(ctx context.Context, cfg *config.Config) {
 
 	router := geoip.NewRouter(routerCfg, nil)
 
-	// Register region pool dialers
+	// Register lightweight region/country views backed by the single primary pool.
 	for _, region := range geoip.AllRegions() {
-		poolTag := fmt.Sprintf("pool-%s", region)
-		if dialer, ok := pool.GetDialer(poolTag); ok {
+		if dialer, ok := pool.GetRegionDialer(pool.Tag, region); ok {
 			router.SetPool(region, dialer)
-			log.Printf("   GeoIP: registered pool %s for region /%s", poolTag, region)
 		}
 	}
+	router.SetRegionResolver(func(selector string) geoip.PoolDialer {
+		if dialer, ok := pool.GetRegionDialer(pool.Tag, selector); ok {
+			return dialer
+		}
+		return nil
+	})
 
-	// Register global pool dialer (for requests without region path)
 	if dialer, ok := pool.GetDialer(pool.Tag); ok {
 		router.SetGlobalPool(dialer)
 	}
@@ -756,12 +759,7 @@ func (m *Manager) prepareSingBoxOptions(ctx context.Context, cfg *config.Config)
 }
 
 func newPrevalidateBoxContext(ctx context.Context) context.Context {
-	inboundRegistry := include.InboundRegistry()
-	outboundRegistry := include.OutboundRegistry()
-	endpointRegistry := include.EndpointRegistry()
-	dnsRegistry := include.DNSTransportRegistry()
-	serviceRegistry := include.ServiceRegistry()
-	return box.Context(ctx, inboundRegistry, outboundRegistry, endpointRegistry, dnsRegistry, serviceRegistry)
+	return include.Context(ctx)
 }
 
 func isPrevalidateProxyOutbound(ob option.Outbound) bool {
@@ -935,8 +933,9 @@ func (m *Manager) createBoxFromOptions(ctx context.Context, opts option.Options)
 		endpointRegistry := include.EndpointRegistry()
 		dnsRegistry := include.DNSTransportRegistry()
 		serviceRegistry := include.ServiceRegistry()
+		certificateRegistry := include.CertificateProviderRegistry()
 
-		boxCtx := box.Context(ctx, inboundRegistry, outboundRegistry, endpointRegistry, dnsRegistry, serviceRegistry)
+		boxCtx := box.Context(ctx, inboundRegistry, outboundRegistry, endpointRegistry, dnsRegistry, serviceRegistry, certificateRegistry)
 		boxCtx = monitor.ContextWith(boxCtx, m.monitorMgr)
 		boxCtx = routing.WithStore(boxCtx, m.routingStore)
 
@@ -1057,6 +1056,7 @@ func (m *Manager) ensureMonitor(ctx context.Context) error {
 		return fmt.Errorf("init monitor manager: %w", err)
 	}
 	monitorMgr.SetLogger(monitorLoggerAdapter{logger: m.logger})
+	monitorMgr.SetOnSweepComplete(m.schedulePostSweepPrune)
 	if m.cfg != nil {
 		monitorMgr.Metadata.Configure(m.cfg.IPMetadata)
 	}

@@ -69,7 +69,7 @@ func startTestConnection(t *testing.T, router *testRouter, anonymous bool, users
 		h.users = append([]auth.User(nil), users...)
 	}
 	closed := make(chan error, 1)
-	go h.NewConnectionEx(context.Background(), server, adapter.InboundContext{Source: M.SocksaddrFromNet(server.RemoteAddr()).Unwrap()}, func(err error) { closed <- err })
+	go h.NewConnection(context.Background(), server, adapter.InboundContext{Source: M.SocksaddrFromNet(server.RemoteAddr()).Unwrap()}, func(err error) { closed <- err })
 	return client, closed
 }
 

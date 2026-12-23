@@ -28,11 +28,11 @@ type exitLookupTask struct {
 	used   bool
 }
 
-const exitLookupWorkerCount = 16
+const exitLookupWorkerCount = 24
 
 func (p *poolOutbound) startExitLookupWorkers() {
 	p.exitLookupOnce.Do(func() {
-		bufSize := max(64, min(16384, len(p.options.Members)))
+		bufSize := max(32, min(2048, len(p.options.Members)))
 		p.exitLookupCh = make(chan exitLookupTask, bufSize)
 		workers := min(exitLookupWorkerCount, max(1, len(p.options.Members)))
 		for range workers {

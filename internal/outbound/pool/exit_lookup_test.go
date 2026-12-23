@@ -139,7 +139,7 @@ func TestFirstExitLookupRequiresSuccessfulHealthProbe(t *testing.T) {
 			member.outbound = &exitDiscoveryTestOutbound{node, conn, exitDial}
 			member.entry = manager.Register(monitor.NodeInfo{Tag: member.tag})
 			p.setMemberProbe(member)
-			if err := p.Start(adapter.StartStateStarted); err != nil {
+			if err := p.Start(adapter.StartStateStarted, nil); err != nil {
 				t.Fatal(err)
 			}
 			member.entry.MarkInitialCheckDone(true)

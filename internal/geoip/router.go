@@ -14,7 +14,10 @@ import (
 	"time"
 )
 
-const regionHeader = "X-Easyproxy-Region"
+const (
+	regionHeader  = "X-Easyproxy-Region"
+	countryHeader = "X-Easyproxy-Country"
+)
 
 // RouterConfig holds configuration for the GeoIP router
 type RouterConfig struct {
@@ -31,16 +34,17 @@ type PoolDialer interface {
 
 // Router handles HTTP proxy requests with path-based region routing
 type Router struct {
-	cfg        RouterConfig
-	pools      map[string]PoolDialer          // region -> dialer
-	global     PoolDialer                     // default pool for requests without region path
-	transports map[PoolDialer]*http.Transport // cached transports per dialer
-	server     *http.Server
-	closed     bool
-	tunnels    map[net.Conn]net.Conn // hijacked client -> upstream
-	stopCh     chan struct{}
-	mu         sync.RWMutex
-	logger     *log.Logger
+	cfg            RouterConfig
+	pools          map[string]PoolDialer          // region -> dialer
+	regionResolver func(string) PoolDialer        // optional dynamic country/region resolver
+	global         PoolDialer                     // default pool for requests without region path
+	transports     map[PoolDialer]*http.Transport // cached transports per dialer
+	server         *http.Server
+	closed         bool
+	tunnels        map[net.Conn]net.Conn // hijacked client -> upstream
+	stopCh         chan struct{}
+	mu             sync.RWMutex
+	logger         *log.Logger
 }
 
 // NewRouter creates a new GeoIP router
@@ -67,12 +71,17 @@ func (r *Router) SetPool(region string, dialer PoolDialer) {
 	r.closeIdleTransportsLocked()
 }
 
-// SetGlobalPool sets the default pool for requests without region path
 func (r *Router) SetGlobalPool(dialer PoolDialer) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.global = dialer
-	// Clear transport cache since pools changed
+	r.closeIdleTransportsLocked()
+}
+
+func (r *Router) SetRegionResolver(resolver func(string) PoolDialer) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.regionResolver = resolver
 	r.closeIdleTransportsLocked()
 }
 
@@ -203,12 +212,31 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	var dialer PoolDialer
+	var resolver func(string) PoolDialer
 	if region != "" {
 		dialer = r.pools[region]
+		if dialer == nil {
+			resolver = r.regionResolver
+		}
 	} else {
 		dialer = r.global
 	}
 	r.mu.RUnlock()
+
+	if dialer == nil && region != "" && resolver != nil {
+		if resolved := resolver(region); resolved != nil {
+			r.mu.Lock()
+			if !r.closed {
+				if existing := r.pools[region]; existing != nil {
+					dialer = existing
+				} else {
+					r.pools[region] = resolved
+					dialer = resolved
+				}
+			}
+			r.mu.Unlock()
+		}
+	}
 
 	if dialer == nil {
 		http.Error(w, "No proxy pool available", http.StatusServiceUnavailable)
@@ -222,60 +250,65 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 }
 
-// parseRequest extracts region and target host from the request
+func isValidRegionOrCountry(selector string) bool {
+	selector = strings.ToLower(strings.TrimSpace(selector))
+	if selector == "" {
+		return false
+	}
+	for _, reg := range AllRegions() {
+		if selector == reg {
+			return true
+		}
+	}
+	return len(selector) == 2 && NormalizeCountryCode(selector) != UnknownCountryCode
+}
+
 func (r *Router) parseRequest(req *http.Request) (region, targetHost string, err error) {
-	// A proxy-specific header works for both regular HTTP requests and CONNECT
-	// tunnels. Remove it before forwarding a regular HTTP request upstream.
 	headerRegion := strings.TrimSpace(req.Header.Get(regionHeader))
 	req.Header.Del(regionHeader)
+	headerCountry := strings.TrimSpace(req.Header.Get(countryHeader))
+	req.Header.Del(countryHeader)
+	if headerRegion == "" {
+		headerRegion = headerCountry
+	}
 	if headerRegion != "" {
 		region = strings.ToLower(headerRegion)
-		for _, reg := range AllRegions() {
-			if region == reg {
-				return region, req.Host, nil
-			}
+		if isValidRegionOrCountry(region) {
+			return region, req.Host, nil
 		}
 		return "", "", fmt.Errorf("unsupported GeoIP region %q", headerRegion)
 	}
 
-	// Retain the existing path and CONNECT authority forms as fallbacks.
 	if req.Method == http.MethodConnect {
-		// CONNECT requests: check if host starts with region prefix
-		// e.g., CONNECT jp/example.com:443 or just example.com:443
 		host := req.Host
-		// net/http parses jp/example.com:443 as URL.Host=jp and
-		// URL.Path=/example.com:443. Rebuild the original authority.
 		if req.URL != nil && req.URL.Host != "" && req.URL.Path != "" {
 			host = req.URL.Host + req.URL.Path
 		}
-		for _, reg := range AllRegions() {
-			prefix := reg + "/"
-			if strings.HasPrefix(host, prefix) {
-				return reg, strings.TrimPrefix(host, prefix), nil
-			}
+		if seg, rest, ok := strings.Cut(host, "/"); ok && rest != "" && isValidRegionOrCountry(seg) {
+			return strings.ToLower(seg), rest, nil
 		}
 		return "", host, nil
 	}
 
-	// For regular HTTP requests, check URL path.
 	path := req.URL.Path
-	for _, reg := range AllRegions() {
-		prefix := "/" + reg + "/"
-		if strings.HasPrefix(path, prefix) {
-			// Rewrite the path
-			escapedPath := req.URL.EscapedPath()
-			req.URL.Path = "/" + strings.TrimPrefix(path, prefix)
-			if strings.HasPrefix(escapedPath, prefix) {
-				req.URL.RawPath = "/" + strings.TrimPrefix(escapedPath, prefix)
+	if strings.HasPrefix(path, "/") && len(path) > 1 {
+		trimmed := path[1:]
+		seg, rest, hasSlash := strings.Cut(trimmed, "/")
+		if isValidRegionOrCountry(seg) {
+			reg := strings.ToLower(seg)
+			if hasSlash {
+				prefix := "/" + seg + "/"
+				escapedPath := req.URL.EscapedPath()
+				req.URL.Path = "/" + rest
+				if strings.HasPrefix(escapedPath, prefix) {
+					req.URL.RawPath = "/" + strings.TrimPrefix(escapedPath, prefix)
+				} else {
+					req.URL.RawPath = ""
+				}
 			} else {
+				req.URL.Path = "/"
 				req.URL.RawPath = ""
 			}
-			return reg, req.Host, nil
-		}
-		// Also check for exact match like /jp
-		if path == "/"+reg {
-			req.URL.Path = "/"
-			req.URL.RawPath = ""
 			return reg, req.Host, nil
 		}
 	}
@@ -383,11 +416,11 @@ func (r *Router) getTransport(dialer PoolDialer) *http.Transport {
 	t = &http.Transport{
 		DialContext:           dialer.DialContext,
 		DisableCompression:    true,
-		TLSHandshakeTimeout:   30 * time.Second,
-		ResponseHeaderTimeout: 30 * time.Second,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   10,
-		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       45 * time.Second,
 	}
 	r.transports[dialer] = t
 	return t

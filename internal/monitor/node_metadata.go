@@ -28,6 +28,14 @@ type nodeMeasurements struct {
 	lastProbe        time.Duration
 	lastProbeAt      time.Time
 	lastOK           time.Time
+	ewmaLatency      time.Duration
+	jitter           time.Duration
+	probeSamples     [3]time.Duration
+	probeSampleCount uint8
+	probeSampleIdx   uint8
+	recentBits       uint16
+	recentTotal      uint8
+	consecutiveOK    uint16
 	healthy          bool
 	wasAvailable     bool
 	blacklisted      bool
@@ -55,7 +63,11 @@ func (m nodeMeasurements) restore(e *entry) {
 	}
 	if m.healthy {
 		e.lastProbe, e.lastProbeAt, e.lastOK = m.lastProbe, m.lastProbeAt, m.lastOK
+		e.ewmaLatency, e.jitter = m.ewmaLatency, m.jitter
+		e.probeSamples, e.probeSampleCount, e.probeSampleIdx = m.probeSamples, m.probeSampleCount, m.probeSampleIdx
+		e.recentBits, e.recentTotal, e.consecutiveOK = m.recentBits, m.recentTotal, m.consecutiveOK
 		e.initialCheckDone, e.available = true, true
+		e.syncQualityFastLocked()
 		e.syncFastStateLocked()
 	}
 }

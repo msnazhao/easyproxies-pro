@@ -7,7 +7,6 @@ import (
 	"math"
 	"net"
 	"net/netip"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,7 +63,7 @@ type TimelineEvent struct {
 	Error     string    `json:"error,omitempty"`
 }
 
-const maxTimelineSize = 20
+const maxTimelineSize = 10
 
 // Snapshot is a runtime view of a proxy node.
 type Snapshot struct {
@@ -81,6 +80,10 @@ type Snapshot struct {
 	ExitVerifiedAt    time.Time       `json:"exit_verified_at,omitzero"`
 	ExitProbeStatus   string          `json:"exit_probe_status,omitempty"`
 	LastLatencyMs     int64           `json:"last_latency_ms"`
+	QualityScore      int64           `json:"quality_score,omitempty"`
+	JitterMs          int64           `json:"jitter_ms,omitempty"`
+	SuccessRate       float64         `json:"success_rate,omitempty"`
+	ExitRank          int             `json:"exit_rank,omitempty"`
 	Available         bool            `json:"available"`
 	InitialCheckDone  bool            `json:"initial_check_done"`
 	Timeline          []TimelineEvent `json:"timeline,omitempty"`
@@ -113,42 +116,52 @@ type EntryHandle struct {
 }
 
 type entry struct {
-	metadataPending    bool
-	metadataUsed       bool
-	metadataVersion    uint64
-	metadataUsageDone  bool
-	nextAbuseCheck     time.Time
-	info               NodeInfo
-	failure            int
-	success            int64
-	timeline           []TimelineEvent
-	blacklist          bool
-	until              time.Time
-	lastError          string
-	lastFail           time.Time
-	lastOK             time.Time
-	lastProbe          time.Duration
-	lastProbeAt        time.Time
-	active             atomic.Int32
-	lastUsedAt         atomic.Int64
-	probe              probeFunc
-	afterProbeSuccess  func(context.Context)
-	probeRun           *probeRun
-	probeGeneration    uint64
-	exitPending        chan struct{}
-	exitProbeFailure   string
-	exitIP             netip.Addr
-	exitVerifiedAt     time.Time
-	exitAttemptedAt    time.Time
-	exitGeneration     uint64
-	release            releaseFunc
-	blacklistFn        func(time.Duration)
-	initialCheckDone   bool
-	available          bool
-	needsRecoveryProbe bool
-	availableFast      atomic.Bool
-	blacklistUntilNano atomic.Int64
-	mu                 sync.RWMutex
+	metadataPending     bool
+	metadataUsed        bool
+	metadataVersion     uint64
+	metadataUsageDone   bool
+	nextAbuseCheck      time.Time
+	info                NodeInfo
+	failure             int
+	success             int64
+	timeline            []TimelineEvent
+	blacklist           bool
+	until               time.Time
+	lastError           string
+	lastFail            time.Time
+	lastOK              time.Time
+	lastProbe           time.Duration
+	lastProbeAt         time.Time
+	ewmaLatency         time.Duration
+	jitter              time.Duration
+	probeSamples        [3]time.Duration
+	probeSampleCount    uint8
+	probeSampleIdx      uint8
+	recentBits          uint16
+	recentTotal         uint8
+	consecutiveOK       uint16
+	qualityScoreMs      atomic.Int64
+	successRatePermille atomic.Int32
+	active              atomic.Int32
+	lastUsedAt          atomic.Int64
+	probe               probeFunc
+	afterProbeSuccess   func(context.Context)
+	probeRun            *probeRun
+	probeGeneration     uint64
+	exitPending         chan struct{}
+	exitProbeFailure    string
+	exitIP              netip.Addr
+	exitVerifiedAt      time.Time
+	exitAttemptedAt     time.Time
+	exitGeneration      uint64
+	release             releaseFunc
+	blacklistFn         func(time.Duration)
+	initialCheckDone    bool
+	available           bool
+	needsRecoveryProbe  bool
+	availableFast       atomic.Bool
+	blacklistUntilNano  atomic.Int64
+	mu                  sync.RWMutex
 }
 
 type enrichTask struct {
@@ -167,10 +180,12 @@ type Manager struct {
 	cfg              Config
 	probeDst         M.Socksaddr
 	probeHost        string // probe target hostname (TLS SNI when probeTLS is true)
-	probeTLS         bool   // HTTPS health check, regardless of certificate policy
-	probeSkipVerify  bool   // explicitly configured certificate-verification override
+	probePath        string
+	probeTLS         bool // HTTPS health check, regardless of certificate policy
+	probeSkipVerify  bool // explicitly configured certificate-verification override
 	probeReady       bool
 	probeConcurrency int
+	onSweepComplete  func(available, failed, total int)
 	mu               sync.RWMutex
 	nodes            map[string]*entry
 	reloadMeasures   map[string]nodeMeasurements
@@ -239,27 +254,27 @@ func clampProbeConcurrency(n int) int {
 	return n
 }
 
-// resolveProbeTarget derives the probe destination and TLS SNI host. HTTPS
-// always uses TLS even if certificate verification is explicitly disabled.
-func resolveProbeTarget(probeTarget string) (dst M.Socksaddr, host string, useTLS, ready bool) {
+func resolveProbeTarget(probeTarget string) (dst M.Socksaddr, host, path string, useTLS, ready bool) {
+	probeTarget = strings.TrimSpace(probeTarget)
 	if probeTarget == "" {
-		return M.Socksaddr{}, "", false, false
+		return M.Socksaddr{}, "", "", false, false
 	}
 	target := probeTarget
 	isHTTPS := strings.HasPrefix(target, "https://")
-	// Strip URL scheme if present (e.g., "https://www.google.com:443" -> "www.google.com:443")
 	if strings.HasPrefix(target, "https://") {
 		target = strings.TrimPrefix(target, "https://")
 	} else if strings.HasPrefix(target, "http://") {
 		target = strings.TrimPrefix(target, "http://")
 	}
-	// Remove trailing path if present
+	path = "/generate_204"
 	if idx := strings.Index(target, "/"); idx != -1 {
+		if rawPath := strings.TrimSpace(target[idx:]); rawPath != "" {
+			path = rawPath
+		}
 		target = target[:idx]
 	}
 	h, port, err := net.SplitHostPort(target)
 	if err != nil {
-		// If no port specified, use default based on original scheme
 		h = target
 		if isHTTPS {
 			port = "443"
@@ -267,7 +282,7 @@ func resolveProbeTarget(probeTarget string) (dst M.Socksaddr, host string, useTL
 			port = "80"
 		}
 	}
-	return M.ParseSocksaddrHostPort(h, parsePort(port)), h, isHTTPS, true
+	return M.ParseSocksaddrHostPort(h, parsePort(port)), h, path, isHTTPS, true
 }
 
 // NewManager constructs a manager and pre-validates the probe target.
@@ -281,7 +296,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		cancel:           cancel,
 		probeConcurrency: clampProbeConcurrency(cfg.ProbeConcurrency),
 	}
-	m.probeDst, m.probeHost, m.probeTLS, m.probeReady = resolveProbeTarget(cfg.ProbeTarget)
+	m.probeDst, m.probeHost, m.probePath, m.probeTLS, m.probeReady = resolveProbeTarget(cfg.ProbeTarget)
 	m.probeSkipVerify = cfg.SkipCertVerify
 	return m, nil
 }
@@ -309,16 +324,17 @@ func (m *Manager) ProbeConcurrency() int {
 	return m.probeConcurrency
 }
 
-// SetProbeTarget re-derives the probe destination and strict-TLS decision from
-// the live config so WebUI changes to probe_target / skip_cert_verify take
-// effect after a reload without a full process restart. The monitor Manager is
-// a long-lived singleton, so without this the startup-time target/TLS mode
-// would persist until the process restarts.
 func (m *Manager) SetProbeTarget(probeTarget string, skipCertVerify bool) {
-	dst, host, useTLS, ready := resolveProbeTarget(probeTarget)
+	dst, host, path, useTLS, ready := resolveProbeTarget(probeTarget)
 	m.mu.Lock()
-	m.probeDst, m.probeHost, m.probeTLS, m.probeReady = dst, host, useTLS, ready
+	m.probeDst, m.probeHost, m.probePath, m.probeTLS, m.probeReady = dst, host, path, useTLS, ready
 	m.probeSkipVerify = skipCertVerify
+	m.mu.Unlock()
+}
+
+func (m *Manager) SetOnSweepComplete(fn func(available, failed, total int)) {
+	m.mu.Lock()
+	m.onSweepComplete = fn
 	m.mu.Unlock()
 }
 
@@ -371,6 +387,61 @@ func (m *Manager) ProbeAllNow(timeout time.Duration) {
 // ProbeUncheckedNow triggers a health check only for nodes without an initial result.
 func (m *Manager) ProbeUncheckedNow(timeout time.Duration) {
 	m.probeNodes(timeout, time.Time{}, true)
+}
+
+// CalibrateAvailableNow re-probes currently available nodes at bounded low
+// concurrency to eliminate queuing inflation from an initial high-concurrency sweep.
+func (m *Manager) CalibrateAvailableNow(timeout time.Duration, maxWorkers int) {
+	if m.ctx.Err() != nil {
+		return
+	}
+	if maxWorkers <= 0 {
+		maxWorkers = 24
+	}
+	m.mu.RLock()
+	entries := make([]*entry, 0, len(m.nodes))
+	for _, e := range m.nodes {
+		e.mu.RLock()
+		ok := e.initialCheckDone && e.available && !e.blacklist && e.probe != nil
+		e.mu.RUnlock()
+		if ok {
+			entries = append(entries, e)
+		}
+	}
+	logger := m.logger
+	m.mu.RUnlock()
+	if len(entries) == 0 {
+		return
+	}
+	sem := make(chan struct{}, min(maxWorkers, len(entries)))
+	var wg sync.WaitGroup
+	var calibrated atomic.Int32
+	for _, e := range entries {
+		select {
+		case sem <- struct{}{}:
+		case <-m.ctx.Done():
+			wg.Wait()
+			return
+		}
+		wg.Add(1)
+		go func(en *entry) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			ctx, cancel := context.WithTimeout(m.ctx, timeout)
+			defer cancel()
+			latency, err, authoritative, generation := en.waitProbe(ctx)
+			if !authoritative || errors.Is(err, context.Canceled) {
+				return
+			}
+			if en.applyProbeResult(ctx, generation, latency, err) && err == nil {
+				calibrated.Add(1)
+			}
+		}(e)
+	}
+	wg.Wait()
+	if logger != nil {
+		logger.Info("low-concurrency latency calibration completed for ", calibrated.Load(), "/", len(entries), " active nodes")
+	}
 }
 
 // CancelActiveSweep cancels any in-flight health-check sweep and clears queued reruns.
@@ -466,12 +537,13 @@ func (m *Manager) runProbeSweep(sweepCtx context.Context, timeout time.Duration,
 		checked := e.initialCheckDone
 		used := since.IsZero() || e.usedSince(since)
 		needsRecovery := e.needsRecoveryLocked(now)
+		staleAvailable := !since.IsZero() && e.available && !e.blacklist && (e.lastProbeAt.IsZero() || e.lastProbeAt.Before(since))
 		e.mu.RUnlock()
 		if onlyUnchecked {
 			if checked {
 				continue
 			}
-		} else if !used && !needsRecovery {
+		} else if !used && !needsRecovery && !staleAvailable {
 			continue
 		}
 		entries = append(entries, e)
@@ -539,9 +611,14 @@ func (m *Manager) runProbeSweep(sweepCtx context.Context, timeout time.Duration,
 		go func(entry *entry, tag string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if !since.IsZero() && !entry.usedSince(since) && !entry.needsRecovery(time.Now()) {
-				m.probeSweepDone.Add(1)
-				return
+			if !since.IsZero() {
+				entry.mu.RLock()
+				stale := entry.available && !entry.blacklist && (entry.lastProbeAt.IsZero() || entry.lastProbeAt.Before(since))
+				entry.mu.RUnlock()
+				if !entry.usedSince(since) && !entry.needsRecovery(time.Now()) && !stale {
+					m.probeSweepDone.Add(1)
+					return
+				}
 			}
 
 			ctx, cancel := context.WithTimeout(sweepCtx, timeout)
@@ -583,6 +660,14 @@ func (m *Manager) runProbeSweep(sweepCtx context.Context, timeout time.Duration,
 	if logger != nil {
 		logger.Info("health check completed: ", availableCount.Load(), " available, ", failedCount.Load(), " failed")
 	}
+	if since.IsZero() && sweepCtx.Err() == nil {
+		m.mu.RLock()
+		onComplete := m.onSweepComplete
+		m.mu.RUnlock()
+		if onComplete != nil {
+			onComplete(int(availableCount.Load()), int(failedCount.Load()), len(entries))
+		}
+	}
 }
 
 // Stop stops the periodic health check.
@@ -620,9 +705,9 @@ func (m *Manager) Register(info NodeInfo) *EntryHandle {
 	}
 	if !ok {
 		e = &entry{
-			info:     info,
-			timeline: make([]TimelineEvent, 0, maxTimelineSize),
+			info: info,
 		}
+		e.successRatePermille.Store(1000)
 		if len(m.reloadMeasures) != 0 && info.URI != "" {
 			if measurements, ok := m.reloadMeasures[nodeIdentity(info)]; ok {
 				measurements.restore(e)
@@ -672,6 +757,14 @@ func (m *Manager) BeginNodeReload() func() {
 				measurements.lastProbe = e.lastProbe
 				measurements.lastProbeAt = e.lastProbeAt
 				measurements.lastOK = e.lastOK
+				measurements.ewmaLatency = e.ewmaLatency
+				measurements.jitter = e.jitter
+				measurements.probeSamples = e.probeSamples
+				measurements.probeSampleCount = e.probeSampleCount
+				measurements.probeSampleIdx = e.probeSampleIdx
+				measurements.recentBits = e.recentBits
+				measurements.recentTotal = e.recentTotal
+				measurements.consecutiveOK = e.consecutiveOK
 				if measurements.lastOK.IsZero() {
 					measurements.lastOK = now
 				}
@@ -705,9 +798,6 @@ func (m *Manager) ClearNodes() {
 	m.nodes = make(map[string]*entry)
 }
 
-// DestinationForProbe exposes the configured destination for health checks.
-// host is the probe target's hostname (used as TLS SNI); useTLS and
-// skipCertVerify independently control the HTTPS handshake and certificate policy.
 func (m *Manager) DestinationForProbe() (dest M.Socksaddr, host string, useTLS, skipCertVerify, ok bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -715,6 +805,15 @@ func (m *Manager) DestinationForProbe() (dest M.Socksaddr, host string, useTLS, 
 		return M.Socksaddr{}, "", false, false, false
 	}
 	return m.probeDst, m.probeHost, m.probeTLS, m.probeSkipVerify, true
+}
+
+func (m *Manager) ProbeSpec() (dest M.Socksaddr, host, path string, useTLS, skipCertVerify, ok bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.probeReady {
+		return M.Socksaddr{}, "", "", false, false, false
+	}
+	return m.probeDst, m.probeHost, m.probePath, m.probeTLS, m.probeSkipVerify, true
 }
 
 // Snapshot returns a sorted copy of current node states.
@@ -747,31 +846,7 @@ func (m *Manager) SnapshotFiltered(onlyAvailable bool) []Snapshot {
 		}
 		snapshots = append(snapshots, snap)
 	}
-	// 按延迟排序（延迟小的在前面，未测试的排在最后）
-	sort.Slice(snapshots, func(i, j int) bool {
-		latencyI := snapshots[i].LastLatencyMs
-		latencyJ := snapshots[j].LastLatencyMs
-		// -1 表示未测试，排在最后
-		if latencyI < 0 && latencyJ < 0 {
-			if snapshots[i].Name == snapshots[j].Name {
-				return snapshots[i].Tag < snapshots[j].Tag
-			}
-			return snapshots[i].Name < snapshots[j].Name // 都未测试时按名称排序
-		}
-		if latencyI < 0 {
-			return false // i 未测试，排在后面
-		}
-		if latencyJ < 0 {
-			return true // j 未测试，i 排在前面
-		}
-		if latencyI == latencyJ {
-			if snapshots[i].Name == snapshots[j].Name {
-				return snapshots[i].Tag < snapshots[j].Tag
-			}
-			return snapshots[i].Name < snapshots[j].Name // 延迟相同时按名称排序
-		}
-		return latencyI < latencyJ
-	})
+	rankAndSortSnapshots(snapshots)
 	return snapshots
 }
 
@@ -808,6 +883,13 @@ func (m *Manager) Probe(ctx context.Context, tag string) (time.Duration, error) 
 	if err != nil {
 		return 0, err
 	}
+	// Return the exact stored steady latency so API/Toast/SSE and node table always match.
+	e.mu.RLock()
+	stored := e.lastProbe
+	e.mu.RUnlock()
+	if stored > 0 {
+		return stored, nil
+	}
 	return latency, nil
 }
 
@@ -825,12 +907,23 @@ func (e *entry) applyProbeResult(ctx context.Context, generation uint64, latency
 		e.lastError = err.Error()
 		e.lastFail = time.Now()
 		e.available = false
+		e.recordWindowOutcomeLocked(false)
+		e.syncQualityFastLocked()
 	} else {
 		e.lastOK = time.Now()
 		e.lastError = ""
-		e.lastProbe = latency
+		if e.ewmaLatency > 0 {
+			e.lastProbe = e.ewmaLatency
+		} else {
+			e.lastProbe = latency
+			e.updateLatencyLocked(latency)
+		}
 		e.lastProbeAt = e.lastOK
 		e.available = true
+		if e.recentTotal == 0 {
+			e.recordWindowOutcomeLocked(true)
+		}
+		e.syncQualityFastLocked()
 	}
 	e.syncFastStateLocked()
 	afterSuccess := e.afterProbeSuccess
@@ -953,6 +1046,11 @@ func (e *entry) snapshot() Snapshot {
 		copy(timelineCopy, e.timeline)
 	}
 
+	rate, samples := e.recentSuccessRateLocked()
+	if samples == 0 {
+		rate = 0
+	}
+
 	return Snapshot{
 		NodeInfo:          e.info,
 		FailureCount:      e.failure,
@@ -967,6 +1065,9 @@ func (e *entry) snapshot() Snapshot {
 		ExitVerifiedAt:    e.exitVerifiedAt,
 		ExitProbeStatus:   exitProbeStatus,
 		LastLatencyMs:     latencyMs,
+		QualityScore:      e.qualityScoreMs.Load(),
+		JitterMs:          e.jitter.Milliseconds(),
+		SuccessRate:       rate,
 		Available:         e.available,
 		InitialCheckDone:  e.initialCheckDone,
 		Timeline:          timelineCopy,
@@ -981,6 +1082,8 @@ func (e *entry) recordFailure(err error) {
 	e.failure++
 	e.lastError = errStr
 	e.lastFail = time.Now()
+	e.recordWindowOutcomeLocked(false)
+	e.syncQualityFastLocked()
 	e.appendTimelineLocked(false, 0, errStr)
 }
 
@@ -999,10 +1102,17 @@ func (e *entry) recordSuccessWithLatency(latency time.Duration) {
 	e.success++
 	e.lastOK = time.Now()
 	e.lastError = ""
-	e.lastProbe = latency
+	e.recordWindowOutcomeLocked(true)
+	e.updateLatencyLocked(latency)
+	if e.ewmaLatency > 0 {
+		e.lastProbe = e.ewmaLatency
+	} else {
+		e.lastProbe = latency
+	}
 	e.lastProbeAt = e.lastOK
-	latencyMs := latency.Milliseconds()
-	if latencyMs == 0 && latency > 0 {
+	e.syncQualityFastLocked()
+	latencyMs := e.lastProbe.Milliseconds()
+	if latencyMs == 0 && e.lastProbe > 0 {
 		latencyMs = 1
 	}
 	e.appendTimelineLocked(true, latencyMs, "")

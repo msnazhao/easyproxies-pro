@@ -79,3 +79,35 @@ func TestParseRequestFallsBackToRegionalConnectAuthority(t *testing.T) {
 		t.Fatalf("target = %q, want %q", target, "example.com:443")
 	}
 }
+
+func TestRouterSupportsAnyISOCountryCodeWithResolver(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/nl/check", nil)
+	region, target, err := (&Router{}).parseRequest(req)
+	if err != nil || region != "nl" || target != "example.com" || req.URL.Path != "/check" {
+		t.Fatalf("parseRequest(/nl/check) = region=%q target=%q path=%q err=%v", region, target, req.URL.Path, err)
+	}
+
+	hdrReq := httptest.NewRequest(http.MethodConnect, "http://example.com:443", nil)
+	hdrReq.Header.Set(countryHeader, "CA")
+	region, _, err = (&Router{}).parseRequest(hdrReq)
+	if err != nil || region != "ca" || hdrReq.Header.Get(countryHeader) != "" {
+		t.Fatalf("parseRequest(X-Easyproxy-Country: CA) = region=%q err=%v", region, err)
+	}
+
+	router := NewRouter(RouterConfig{}, nil)
+	defer router.Stop()
+	var resolved string
+	router.SetRegionResolver(func(sel string) PoolDialer {
+		resolved = sel
+		return &pointerDialer{dial: (&net.Dialer{}).DialContext}
+	})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, upstream.URL+"/nl/", nil))
+	if rec.Code != http.StatusOK || resolved != "nl" {
+		t.Fatalf("resolved=%q code=%d", resolved, rec.Code)
+	}
+}
