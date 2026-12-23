@@ -13,7 +13,7 @@
 - 使用免认证的 `/sub/proxies2` 获取 SOCKS5 中转订阅。每个近期验证过的健康出口 IP 只保留一条链接，链接中包含主代理入口凭据。
 - 周期健康检查只覆盖活跃节点，出口复核在后台运行，AbuseIPDB 评分按出口 IP 缓存。
 
-固定版本镜像为 `ghcr.io/msnazhao/easyproxies-pro:26.11.20`。发布页提供 Linux amd64 和 arm64 二进制。 [GitHub 发布](https://github.com/msnazhao/easyproxies-pro/releases/tag/v26.11.20) · [更新日志](CHANGELOG.md#261120---2026-11-20)
+每次推送到 `main` 或 `master` 都会自动发布 GitHub Release 和多架构 Docker 镜像，版本标签格式为 `YY.MM.DD`（UTC）；默认分支还会更新 `latest`。Release 附带 Linux amd64 和 arm64 二进制文件。[GitHub Releases](https://github.com/msnazhao/easyproxies-pro/releases) · [更新日志](CHANGELOG.md#261120---2026-11-20)
 
 ## 当前能力
 

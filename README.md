@@ -13,7 +13,7 @@
 - Fetch one SOCKS5 relay link per healthy, recently verified exit IP from `/sub/proxies2`. The public endpoint includes the proxy listener credentials in each link.
 - Periodic health checks focus on nodes with active connections. Exit verification and AbuseIPDB refresh reuse background checks and cached results.
 
-The versioned image is `ghcr.io/msnazhao/easyproxies-pro:26.11.20`. Linux amd64 and arm64 binaries are available on the release page. [GitHub release](https://github.com/msnazhao/easyproxies-pro/releases/tag/v26.11.20) · [Changelog](CHANGELOG.md#261120---2026-11-20)
+Each push to `main` or `master` publishes a GitHub release and a multi-architecture Docker image tagged `YY.MM.DD` (UTC), and updates `latest` on the default branch. Linux amd64 and arm64 binaries are attached to the release. [GitHub releases](https://github.com/msnazhao/easyproxies-pro/releases) · [Changelog](CHANGELOG.md#261120---2026-11-20)
 
 ## Features
 

@@ -13,7 +13,6 @@ jobs:
     timeout-minutes: 30
     env:
       FEATURE_TAGS: with_utls with_quic with_grpc with_wireguard with_gvisor with_clash_api
-      VERSION: 26.11.20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,7 +52,21 @@ jobs:
         run: |
           sh -n entrypoint.sh
           node --test scripts/test-ui.mjs scripts/test-entrypoint.mjs
+      - name: Resolve release version
+        id: version
+        env:
+          RUN_STARTED_AT: ${{ github.run_started_at }}
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(date -u -d "$RUN_STARTED_AT" +'%y.%m.%d')"
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
       - name: Linux cross-platform builds
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
         run: |
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags "$FEATURE_TAGS" -o "$RUNNER_TEMP/easy_proxies-$VERSION-$arch" ./cmd/easy_proxies
@@ -61,9 +74,9 @@ jobs:
       - name: Upload Linux binaries
         uses: actions/upload-artifact@v6
         with:
-          name: easy-proxies-linux-${{ env.VERSION }}
+          name: easy-proxies-linux-${{ steps.version.outputs.value }}
           path: |
-            ${{ runner.temp }}/easy_proxies-${{ env.VERSION }}-amd64
-            ${{ runner.temp }}/easy_proxies-${{ env.VERSION }}-arm64
+            ${{ runner.temp }}/easy_proxies-${{ steps.version.outputs.value }}-amd64
+            ${{ runner.temp }}/easy_proxies-${{ steps.version.outputs.value }}-arm64
           if-no-files-found: error
           retention-days: 30
