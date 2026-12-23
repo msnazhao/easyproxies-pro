@@ -66,7 +66,7 @@ docker compose up -d
 
 ### 3. Run from Source
 
-Use **Go 1.26.11 or newer**. The Docker builder is pinned to Go 1.26.11.
+Use **Go 1.26.12 or newer**. The Docker builder is pinned to Go 1.26.12.
 
 ```bash
 go run ./cmd/easy_proxies --config config.yaml
@@ -101,7 +101,7 @@ docker compose pull easy_proxies
 docker compose up -d --force-recreate easy_proxies
 ```
 
-Recreating the container clears in-memory named sessions, but saved per-node ports survive. A management password change takes effect immediately and requires a new login. Directory mounts provide atomic configuration replacement; individual-file bind mounts remain compatible through a locked in-place fallback, without the same crash/power-loss atomicity guarantees. Source builds need Go 1.26.11+ and the production feature tags for optional protocols/traffic statistics.
+Recreating the container clears in-memory named sessions, but saved per-node ports survive. A management password change takes effect immediately and requires a new login. Directory mounts provide atomic configuration replacement; individual-file bind mounts remain compatible through a locked in-place fallback, without the same crash/power-loss atomicity guarantees. Source builds need Go 1.26.12+ and the production feature tags for optional protocols/traffic statistics.
 
 ## Configuration
 
@@ -576,7 +576,7 @@ See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## Development
 
-Use **Go 1.26.11 or newer** (see `go.mod`) and Node.js 24 for fixture tests. The Docker builder is pinned to Go 1.26.11. GitHub Actions runs the following checks before publishing images.
+Use **Go 1.26.12 or newer** (see `go.mod`) and Node.js 24 for fixture tests. The Docker builder is pinned to Go 1.26.12. GitHub Actions runs the following checks before publishing images.
 
 ```bash
 go test -count=1 ./...
